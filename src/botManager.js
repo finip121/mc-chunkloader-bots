@@ -55,6 +55,14 @@ class BotManager {
     return worker.forceReconnect();
   }
 
+  getBotMaps(username) {
+    const worker = this.findWorker(username);
+    if (!worker) {
+      return null;
+    }
+    return worker.getMapsPayload();
+  }
+
   getSummary() {
     const bots = this.workers.map((worker) => worker.getStatus());
     const online = bots.filter((bot) => bot.status === 'online').length;
