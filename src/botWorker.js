@@ -80,6 +80,7 @@ class BotWorker {
     this.authSent = false;
     this.postJoinStarted = false;
     this.waitingForVerification = false;
+    this.sneaking = config.sneak !== false;
     this.timers = new Set();
     this.sleepCancelers = new Set();
     this.armSwingInterval = null;
@@ -278,7 +279,14 @@ class BotWorker {
         const truncated = clean.length > 140 ? `${clean.slice(0, 140)}...` : clean;
         this.log(`[Чат] ${truncated}`);
         const lower = clean.toLowerCase();
-        if (matchesAny(lower, ['картинки', 'капч', 'проверк'])) {
+        if (lower.includes('проверка пройдена')) {
+          this.waitingForVerification = false;
+          this.scheduleTimeout(() => {
+            if (this.bot === bot) {
+              this.applySneak(bot);
+            }
+          }, 1000);
+        } else if (matchesAny(lower, ['картинки', 'капч', 'проверк'])) {
           this.waitingForVerification = true;
         }
       }
@@ -300,6 +308,15 @@ class BotWorker {
         firstSpawnHandled = true;
         this.log('Бот заспавнился в мире');
         this.handlePostSpawnAuthAndCommands(bot);
+      }
+
+      if (!this.waitingForVerification && this.sneaking) {
+        this.applySneak(bot);
+        this.scheduleTimeout(() => {
+          if (this.bot === bot) {
+            this.applySneak(bot);
+          }
+        }, 1000);
       }
     });
 
@@ -540,7 +557,37 @@ class BotWorker {
     }
   }
 
+  applySneak(bot) {
+    if (
+      this.stopped ||
+      this.bot !== bot ||
+      !bot.entity ||
+      this.waitingForVerification
+    ) {
+      return;
+    }
+    try {
+      bot.setControlState('sneak', Boolean(this.sneaking));
+    } catch {
+      // Ignore control state errors during world transitions.
+    }
+  }
+
+  setSneak(enabled) {
+    this.sneaking = Boolean(enabled);
+    if (this.bot && this.bot.entity) {
+      try {
+        this.bot.setControlState('sneak', this.sneaking);
+      } catch {
+        // Ignore control state errors.
+      }
+    }
+    this.log(`Шифт ${this.sneaking ? 'включён' : 'выключен'}`);
+    return { ok: true, sneaking: this.sneaking };
+  }
+
   startArmSwingLoop(bot) {
+    this.applySneak(bot);
     const swingCfg = this.config.armSwing || {};
     if (swingCfg.enabled === false) {
       return;
@@ -557,6 +604,8 @@ class BotWorker {
       if (this.stopped || this.bot !== bot || !bot.entity) {
         return;
       }
+
+      this.applySneak(bot);
 
       try {
         if (attackNearest) {
@@ -860,6 +909,7 @@ class BotWorker {
         ? new Date(this.connectedSince).toISOString()
         : null,
       reconnectCount: this.reconnectCount,
+      sneaking: this.sneaking,
       position,
       hasMap: this.maps.size > 0,
       mapCount: this.maps.size,
