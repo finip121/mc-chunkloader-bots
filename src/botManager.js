@@ -34,6 +34,27 @@ class BotManager {
     }
   }
 
+  findWorker(username) {
+    const target = String(username || '').trim();
+    return this.workers.find((w) => w.config.username === target) || null;
+  }
+
+  sendChat(username, message) {
+    const worker = this.findWorker(username);
+    if (!worker) {
+      return { ok: false, error: `Бот "${username}" не найден` };
+    }
+    return worker.sendManualChat(message);
+  }
+
+  reconnectBot(username) {
+    const worker = this.findWorker(username);
+    if (!worker) {
+      return { ok: false, error: `Бот "${username}" не найден` };
+    }
+    return worker.forceReconnect();
+  }
+
   getSummary() {
     const bots = this.workers.map((worker) => worker.getStatus());
     const online = bots.filter((bot) => bot.status === 'online').length;
