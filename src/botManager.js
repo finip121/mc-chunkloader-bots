@@ -55,6 +55,20 @@ class BotManager {
     return worker.forceReconnect();
   }
 
+  reconnectAll() {
+    for (const worker of this.workers) {
+      worker.forceReconnect();
+    }
+  }
+
+  setDefaultProxy(proxyObj) {
+    for (const worker of this.workers) {
+      if (!worker.config.proxy) {
+        worker.config.proxy = proxyObj;
+      }
+    }
+  }
+
   getBotMaps(username) {
     const worker = this.findWorker(username);
     if (!worker) {
