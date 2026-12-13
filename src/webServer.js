@@ -1,5 +1,7 @@
 const http = require('http');
 
+const MAX_BODY_BYTES = 8192;
+
 const STATUS_BADGES = {
   online: { label: 'Онлайн', bg: '#123d28', fg: '#5ee39a' },
   connecting: { label: 'Подключение', bg: '#3d3112', fg: '#f6c756' },
@@ -17,75 +19,49 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
-function formatDuration(seconds) {
-  const s = Math.max(0, Math.floor(seconds));
-  const days = Math.floor(s / 86400);
-  const hours = Math.floor((s % 86400) / 3600);
-  const mins = Math.floor((s % 3600) / 60);
-  const secs = s % 60;
-  const parts = [];
-  if (days > 0) parts.push(`${days}д`);
-  if (hours > 0 || days > 0) parts.push(`${hours}ч`);
-  if (mins > 0 || hours > 0 || days > 0) parts.push(`${mins}м`);
-  parts.push(`${secs}с`);
-  return parts.join(' ');
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        reject(new Error('Invalid JSON body'));
+      }
+    });
+
+    req.on('error', (err) => reject(err));
+  });
 }
 
-function renderDashboardHtml(summary, uptimeSeconds) {
-  const rows = summary.bots
-    .map((bot) => {
-      const badge = STATUS_BADGES[bot.status] || {
-        label: bot.status,
-        bg: '#2b303b',
-        fg: '#c9d1d9',
-      };
-      const coords = bot.position
-        ? `${bot.position.x}, ${bot.position.y}, ${bot.position.z}`
-        : '—';
-      const since = bot.connectedSince
-        ? bot.connectedSince.replace('T', ' ').replace(/\.\d+Z$/, ' UTC')
-        : '—';
-
-      return `
-        <tr>
-          <td><strong>${escapeHtml(bot.username)}</strong></td>
-          <td>
-            <span class="badge" style="background:${badge.bg};color:${badge.fg};">
-              ${escapeHtml(badge.label)}
-            </span>
-          </td>
-          <td><code>${escapeHtml(bot.server)}</code></td>
-          <td><code>${escapeHtml(coords)}</code></td>
-          <td>${escapeHtml(since)}</td>
-          <td>${Number(bot.reconnectCount || 0)}</td>
-          <td>
-            <div>${escapeHtml(bot.lastEvent || '—')}</div>
-            ${bot.lastError ? `<div class="error">${escapeHtml(bot.lastError)}</div>` : ''}
-          </td>
-        </tr>
-      `;
-    })
-    .join('');
-
-  const logsHtml = summary.bots
-    .map((bot) => {
-      const lines = (bot.recentLogs || []).map((l) => escapeHtml(l)).join('\n');
-      return `<div class="log-card">
-        <div class="log-title">${escapeHtml(bot.username)}</div>
-        <pre class="log-box">${lines || 'Логов пока нет'}</pre>
-      </div>`;
-    })
-    .join('');
+function renderDashboardHtml(initialSummary, initialUptime) {
+  const initialJson = JSON.stringify({
+    uptimeSeconds: initialUptime,
+    ...initialSummary,
+  }).replace(/</g, '\\u003c');
 
   return `<!DOCTYPE html>
 <html lang="ru">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="refresh" content="10" />
   <title>Minecraft Chunk-Loader Bots</title>
   <style>
     :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
     body {
       margin: 0;
       padding: 24px;
@@ -111,62 +87,129 @@ function renderDashboardHtml(summary, uptimeSeconds) {
       padding: 8px 14px;
       font-size: 14px;
     }
-    .table-wrap {
-      overflow-x: auto;
+    .bot-card {
       background: #161b22;
       border: 1px solid #30363d;
       border-radius: 10px;
+      margin-bottom: 18px;
+      overflow: hidden;
     }
-    table { width: 100%; border-collapse: collapse; font-size: 14px; }
-    th, td {
-      text-align: left;
-      padding: 12px 14px;
+    .bot-header {
+      background: #1c2128;
+      padding: 12px 16px;
       border-bottom: 1px solid #21262d;
-      vertical-align: top;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
     }
-    th { color: #8b949e; font-weight: 600; background: #1c2128; }
-    tr:last-child td { border-bottom: none; }
+    .bot-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .badge {
       display: inline-block;
-      padding: 3px 9px;
+      padding: 3px 10px;
       border-radius: 999px;
       font-size: 12px;
       font-weight: 600;
       white-space: nowrap;
     }
-    .error { color: #f47b84; font-size: 12px; margin-top: 4px; }
-    code {
-      background: #0d1117;
-      padding: 2px 6px;
-      border-radius: 4px;
-      font-size: 12px;
-    }
-    .logs-section { margin-top: 20px; }
-    .logs-section h2 { font-size: 16px; margin: 0 0 12px; color: #c9d1d9; }
-    .log-card {
-      background: #161b22;
-      border: 1px solid #30363d;
-      border-radius: 10px;
-      margin-bottom: 12px;
-      overflow: hidden;
-    }
-    .log-title {
-      background: #1c2128;
-      padding: 8px 14px;
-      font-weight: 600;
+    .bot-meta {
+      display: flex;
+      gap: 16px;
+      flex-wrap: wrap;
       font-size: 13px;
+      color: #8b949e;
+      padding: 10px 16px;
       border-bottom: 1px solid #21262d;
     }
+    .bot-body {
+      display: grid;
+      grid-template-columns: 280px 1fr;
+      gap: 16px;
+      padding: 16px;
+    }
+    @media (max-width: 780px) {
+      .bot-body { grid-template-columns: 1fr; }
+    }
+    .map-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      background: #0d1117;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .map-canvas {
+      width: 256px;
+      height: 256px;
+      image-rendering: pixelated;
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 4px;
+    }
+    .map-caption { font-size: 12px; color: #8b949e; text-align: center; }
+    .controls-col {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+    .chat-form {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .chat-input {
+      flex: 1;
+      min-width: 180px;
+      background: #0d1117;
+      color: #e6edf3;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 9px 12px;
+      font-size: 14px;
+    }
+    .btn {
+      background: #238636;
+      color: #ffffff;
+      border: none;
+      border-radius: 6px;
+      padding: 9px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn:hover { background: #2ea043; }
+    .btn-secondary {
+      background: #21262d;
+      color: #c9d1d9;
+      border: 1px solid #30363d;
+    }
+    .btn-secondary:hover { background: #30363d; }
+    .action-msg { font-size: 12px; min-height: 16px; color: #5ee39a; }
+    .action-msg.err { color: #f47b84; }
     .log-box {
       margin: 0;
-      padding: 12px 14px;
+      padding: 12px;
+      background: #0d1117;
+      border: 1px solid #30363d;
+      border-radius: 8px;
       font-size: 12px;
       line-height: 1.5;
       color: #c9d1d9;
       white-space: pre-wrap;
       word-break: break-word;
-      max-height: 260px;
+      height: 215px;
       overflow-y: auto;
+    }
+    code {
+      background: #0d1117;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 12px;
+      color: #e6edf3;
     }
     footer {
       margin-top: 14px;
@@ -185,40 +228,280 @@ function renderDashboardHtml(summary, uptimeSeconds) {
     <header>
       <h1>Твинк-боты (Chunk-Loader 24/7)</h1>
       <div class="stats">
-        <div class="stat">Онлайн: <strong>${summary.online} / ${summary.total}</strong></div>
-        <div class="stat">Аптайм: <strong>${escapeHtml(formatDuration(uptimeSeconds))}</strong></div>
+        <div class="stat">Онлайн: <strong id="stat-online">—</strong></div>
+        <div class="stat">Аптайм: <strong id="stat-uptime">—</strong></div>
       </div>
     </header>
 
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Ник</th>
-            <th>Статус</th>
-            <th>Сервер</th>
-            <th>Координаты</th>
-            <th>В сети с</th>
-            <th>Реконнекты</th>
-            <th>Последнее событие</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${rows || '<tr><td colspan="7">Боты не настроены</td></tr>'}
-        </tbody>
-      </table>
-    </div>
-
-    <section class="logs-section">
-      <h2>Последние логи</h2>
-      ${logsHtml || '<div class="stat">Нет активных ботов</div>'}
-    </section>
+    <div id="bots-container"></div>
 
     <footer>
-      <span>Страница обновляется автоматически каждые 10 секунд</span>
+      <span>Статус, карта и логи обновляются каждые 2.5 сек без перезагрузки</span>
       <span>API: <a href="/health">/health</a> | <a href="/api/status">/api/status</a></span>
     </footer>
   </div>
+
+  <script>
+    const STATUS_BADGES = ${JSON.stringify(STATUS_BADGES)};
+    const BASE_COLORS = [
+      [0,0,0],[127,178,56],[247,233,163],[199,199,199],[255,0,0],[160,160,255],
+      [167,167,167],[0,124,0],[255,255,255],[164,168,184],[151,109,77],[112,112,112],
+      [64,64,255],[143,119,72],[255,252,245],[216,127,51],[178,76,216],[102,153,216],
+      [229,229,51],[127,204,25],[242,127,165],[76,76,76],[153,153,153],[76,127,153],
+      [127,63,178],[51,76,178],[102,76,51],[102,127,51],[153,51,51],[25,25,25],
+      [250,238,77],[92,219,213],[74,128,255],[0,217,58],[129,86,49],[112,2,0],
+      [209,177,161],[159,82,36],[149,87,108],[112,108,138],[186,133,36],[103,117,53],
+      [160,77,78],[57,41,35],[135,107,98],[87,92,92],[122,73,88],[76,62,92],
+      [76,50,35],[76,82,42],[142,60,46],[37,22,16],[189,48,49],[148,63,97],
+      [92,25,29],[22,126,134],[58,142,140],[86,44,62],[20,180,133],[100,100,100],
+      [216,175,147],[127,167,150]
+    ];
+    const SHADE_MULTS = [180, 220, 255, 135];
+
+    function formatDuration(seconds) {
+      const s = Math.max(0, Math.floor(seconds || 0));
+      const d = Math.floor(s / 86400);
+      const h = Math.floor((s % 86400) / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const sec = s % 60;
+      const parts = [];
+      if (d > 0) parts.push(d + 'д');
+      if (h > 0 || d > 0) parts.push(h + 'ч');
+      if (m > 0 || h > 0 || d > 0) parts.push(m + 'м');
+      parts.push(sec + 'с');
+      return parts.join(' ');
+    }
+
+    function drawMapOnCanvas(canvas, base64) {
+      const ctx = canvas.getContext('2d');
+      if (!base64) {
+        ctx.fillStyle = '#0d1117';
+        ctx.fillRect(0, 0, 128, 128);
+        return;
+      }
+      const binary = atob(base64);
+      const img = ctx.createImageData(128, 128);
+      const len = Math.min(binary.length, 128 * 128);
+      for (let i = 0; i < len; i++) {
+        const colorId = binary.charCodeAt(i);
+        const baseIdx = Math.floor(colorId / 4);
+        const shadeIdx = colorId % 4;
+        const p = i * 4;
+        if (baseIdx <= 0 || baseIdx >= BASE_COLORS.length) {
+          img.data[p] = 13;
+          img.data[p + 1] = 17;
+          img.data[p + 2] = 23;
+          img.data[p + 3] = 255;
+        } else {
+          const rgb = BASE_COLORS[baseIdx];
+          const mult = SHADE_MULTS[shadeIdx] / 255;
+          img.data[p] = Math.floor(rgb[0] * mult);
+          img.data[p + 1] = Math.floor(rgb[1] * mult);
+          img.data[p + 2] = Math.floor(rgb[2] * mult);
+          img.data[p + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+
+    const botCards = new Map();
+
+    function createBotCard(bot) {
+      const card = document.createElement('div');
+      card.className = 'bot-card';
+
+      const header = document.createElement('div');
+      header.className = 'bot-header';
+
+      const titleWrap = document.createElement('div');
+      titleWrap.className = 'bot-title';
+      const nameEl = document.createElement('strong');
+      nameEl.textContent = bot.username;
+      const badgeEl = document.createElement('span');
+      badgeEl.className = 'badge';
+      const serverEl = document.createElement('code');
+      titleWrap.append(nameEl, badgeEl, serverEl);
+
+      const reconnectBtn = document.createElement('button');
+      reconnectBtn.type = 'button';
+      reconnectBtn.className = 'btn btn-secondary';
+      reconnectBtn.textContent = 'Переподключить';
+
+      header.append(titleWrap, reconnectBtn);
+
+      const meta = document.createElement('div');
+      meta.className = 'bot-meta';
+
+      const body = document.createElement('div');
+      body.className = 'bot-body';
+
+      const mapBox = document.createElement('div');
+      mapBox.className = 'map-box';
+      const canvas = document.createElement('canvas');
+      canvas.width = 128;
+      canvas.height = 128;
+      canvas.className = 'map-canvas';
+      const mapCaption = document.createElement('div');
+      mapCaption.className = 'map-caption';
+      mapBox.append(canvas, mapCaption);
+
+      const controlsCol = document.createElement('div');
+      controlsCol.className = 'controls-col';
+
+      const form = document.createElement('form');
+      form.className = 'chat-form';
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'chat-input';
+      input.placeholder = 'Введите цифры капчи или команду (например /login ...)';
+      input.autocomplete = 'off';
+      const sendBtn = document.createElement('button');
+      sendBtn.type = 'submit';
+      sendBtn.className = 'btn';
+      sendBtn.textContent = 'Отправить в чат';
+      form.append(input, sendBtn);
+
+      const actionMsg = document.createElement('div');
+      actionMsg.className = 'action-msg';
+
+      const logBox = document.createElement('pre');
+      logBox.className = 'log-box';
+
+      controlsCol.append(form, actionMsg, logBox);
+      body.append(mapBox, controlsCol);
+      card.append(header, meta, body);
+
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const text = input.value.trim();
+        if (!text) return;
+        actionMsg.className = 'action-msg';
+        actionMsg.textContent = 'Отправка...';
+        try {
+          const res = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: bot.username, message: text }),
+          });
+          const data = await res.json();
+          if (res.ok && data.ok) {
+            input.value = '';
+            actionMsg.textContent = 'Отправлено: ' + text;
+            refreshStatus();
+          } else {
+            actionMsg.className = 'action-msg err';
+            actionMsg.textContent = data.error || 'Ошибка отправки';
+          }
+        } catch (err) {
+          actionMsg.className = 'action-msg err';
+          actionMsg.textContent = 'Ошибка сети: ' + err.message;
+        }
+      });
+
+      reconnectBtn.addEventListener('click', async () => {
+        actionMsg.className = 'action-msg';
+        actionMsg.textContent = 'Переподключение...';
+        try {
+          const res = await fetch('/api/reconnect', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: bot.username }),
+          });
+          const data = await res.json();
+          if (res.ok && data.ok) {
+            actionMsg.textContent = 'Запущено переподключение';
+            refreshStatus();
+          } else {
+            actionMsg.className = 'action-msg err';
+            actionMsg.textContent = data.error || 'Ошибка';
+          }
+        } catch (err) {
+          actionMsg.className = 'action-msg err';
+          actionMsg.textContent = 'Ошибка сети: ' + err.message;
+        }
+      });
+
+      return { card, badgeEl, serverEl, meta, canvas, mapCaption, logBox };
+    }
+
+    function applyData(data) {
+      document.getElementById('stat-online').textContent = data.online + ' / ' + data.total;
+      document.getElementById('stat-uptime').textContent = formatDuration(data.uptimeSeconds);
+
+      const container = document.getElementById('bots-container');
+      const bots = data.bots || [];
+
+      for (const bot of bots) {
+        let refs = botCards.get(bot.username);
+        if (!refs) {
+          refs = createBotCard(bot);
+          botCards.set(bot.username, refs);
+          container.appendChild(refs.card);
+        }
+
+        const badge = STATUS_BADGES[bot.status] || {
+          label: bot.status,
+          bg: '#2b303b',
+          fg: '#c9d1d9',
+        };
+        refs.badgeEl.style.background = badge.bg;
+        refs.badgeEl.style.color = badge.fg;
+        refs.badgeEl.textContent = badge.label;
+        refs.serverEl.textContent = bot.server;
+
+        const coords = bot.position
+          ? bot.position.x + ', ' + bot.position.y + ', ' + bot.position.z
+          : '—';
+        const since = bot.connectedSince
+          ? bot.connectedSince.replace('T', ' ').replace(/\\.\\d+Z$/, ' UTC')
+          : '—';
+
+        refs.meta.textContent = '';
+        const items = [
+          ['Координаты:', coords],
+          ['В сети с:', since],
+          ['Реконнекты:', String(bot.reconnectCount || 0)],
+          ['Событие:', bot.lastEvent || '—'],
+        ];
+        if (bot.lastError) {
+          items.push(['Ошибка:', bot.lastError]);
+        }
+        for (const [k, v] of items) {
+          const span = document.createElement('span');
+          const b = document.createElement('strong');
+          b.textContent = k + ' ';
+          span.append(b, document.createTextNode(v));
+          refs.meta.appendChild(span);
+        }
+
+        drawMapOnCanvas(refs.canvas, bot.mapBase64);
+        refs.mapCaption.textContent = bot.hasMap
+          ? 'Карта получена (' + (bot.mapUpdatedAt || '').slice(11, 19) + ' UTC)'
+          : 'Ожидание карты от сервера...';
+
+        const nearBottom =
+          refs.logBox.scrollHeight - refs.logBox.scrollTop - refs.logBox.clientHeight < 24;
+        refs.logBox.textContent = (bot.recentLogs || []).join('\\n') || 'Логов пока нет';
+        if (nearBottom) {
+          refs.logBox.scrollTop = refs.logBox.scrollHeight;
+        }
+      }
+    }
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch('/api/status', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        applyData(data);
+      } catch {
+        // Ignore transient polling failures.
+      }
+    }
+
+    applyData(${initialJson});
+    setInterval(refreshStatus, 2500);
+  </script>
 </body>
 </html>`;
 }
@@ -227,12 +510,12 @@ function startWebServer(botManager) {
   const port = Number(process.env.PORT) || 3000;
   const startedAt = Date.now();
 
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const reqPath = (req.url || '/').split('?')[0];
     const uptimeSeconds = Math.floor((Date.now() - startedAt) / 1000);
     const summary = botManager.getSummary();
 
-    if (reqPath === '/health') {
+    if (req.method === 'GET' && reqPath === '/health') {
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
@@ -248,26 +531,52 @@ function startWebServer(botManager) {
       return;
     }
 
-    if (reqPath === '/api/status') {
+    if (req.method === 'GET' && reqPath === '/api/status') {
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
       });
       res.end(
-        JSON.stringify(
-          {
-            status: 'ok',
-            uptimeSeconds,
-            ...summary,
-          },
-          null,
-          2
-        )
+        JSON.stringify({
+          status: 'ok',
+          uptimeSeconds,
+          ...summary,
+        })
       );
       return;
     }
 
-    if (reqPath === '/') {
+    if (req.method === 'POST' && reqPath === '/api/chat') {
+      try {
+        const body = await readJsonBody(req);
+        const result = botManager.sendChat(body.username, body.message);
+        res.writeHead(result.ok ? 200 : 400, {
+          'Content-Type': 'application/json; charset=utf-8',
+        });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && reqPath === '/api/reconnect') {
+      try {
+        const body = await readJsonBody(req);
+        const result = botManager.reconnectBot(body.username);
+        res.writeHead(result.ok ? 200 : 400, {
+          'Content-Type': 'application/json; charset=utf-8',
+        });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && reqPath === '/') {
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
