@@ -38,9 +38,10 @@ function readJsonBody(req) {
   });
 }
 
-function renderDashboardHtml(initialSummary, initialUptime) {
+function renderDashboardHtml(initialSummary, initialUptime, initialVpn) {
   const initialJson = JSON.stringify({
     uptimeSeconds: initialUptime,
+    vpn: initialVpn || null,
     ...initialSummary,
   }).replace(/</g, '\\u003c');
 
@@ -227,6 +228,30 @@ function renderDashboardHtml(initialSummary, initialUptime) {
       font-size: 12px;
       color: #e6edf3;
     }
+    .vpn-bar {
+      display: none;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 10px;
+      padding: 12px 16px;
+      margin-bottom: 18px;
+      font-size: 13px;
+    }
+    .vpn-bar.visible { display: flex; }
+    .vpn-select {
+      flex: 1;
+      min-width: 220px;
+      max-width: 420px;
+      background: #0d1117;
+      color: #e6edf3;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-size: 13px;
+    }
     footer {
       margin-top: 14px;
       color: #8b949e;
@@ -248,6 +273,14 @@ function renderDashboardHtml(initialSummary, initialUptime) {
         <div class="stat">Аптайм: <strong id="stat-uptime">—</strong></div>
       </div>
     </header>
+
+    <div id="vpn-bar" class="vpn-bar">
+      <strong>Quattro VPN:</strong>
+      <span id="vpn-status" class="badge">—</span>
+      <select id="vpn-select" class="vpn-select"></select>
+      <button id="vpn-switch-btn" type="button" class="btn btn-secondary">Сменить сервер VPN</button>
+      <span id="vpn-msg" class="action-msg"></span>
+    </div>
 
     <div id="bots-container"></div>
 
@@ -587,9 +620,72 @@ function renderDashboardHtml(initialSummary, initialUptime) {
       }
     }
 
+    const vpnBar = document.getElementById('vpn-bar');
+    const vpnStatusEl = document.getElementById('vpn-status');
+    const vpnSelect = document.getElementById('vpn-select');
+    const vpnSwitchBtn = document.getElementById('vpn-switch-btn');
+    const vpnMsg = document.getElementById('vpn-msg');
+    let vpnOptionsKey = '';
+
+    vpnSwitchBtn.addEventListener('click', async () => {
+      const idx = Number(vpnSelect.value);
+      if (Number.isNaN(idx)) return;
+      vpnMsg.className = 'action-msg';
+      vpnMsg.textContent = 'Переключение VPN...';
+      try {
+        const res = await fetch('/api/vpn/switch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ index: idx }),
+        });
+        const result = await res.json();
+        if (res.ok && result.ok) {
+          vpnMsg.textContent = 'Переключено, боты переподключаются';
+          refreshStatus();
+        } else {
+          vpnMsg.className = 'action-msg err';
+          vpnMsg.textContent = result.error || 'Ошибка переключения VPN';
+        }
+      } catch (err) {
+        vpnMsg.className = 'action-msg err';
+        vpnMsg.textContent = 'Ошибка сети: ' + err.message;
+      }
+    });
+
+    function applyVpnData(vpn) {
+      if (!vpn || !vpn.enabled) {
+        vpnBar.classList.remove('visible');
+        return;
+      }
+      vpnBar.classList.add('visible');
+      const ok = vpn.status === 'running';
+      vpnStatusEl.style.background = ok ? '#123d28' : '#3d3112';
+      vpnStatusEl.style.color = ok ? '#5ee39a' : '#f6c756';
+      vpnStatusEl.textContent = ok
+        ? (vpn.activeNode ? vpn.activeNode.label : 'Активен')
+        : (vpn.lastError || vpn.status);
+
+      const nodes = vpn.nodes || [];
+      const key = nodes.map((n) => n.index + ':' + n.label).join('|');
+      if (key !== vpnOptionsKey) {
+        vpnOptionsKey = key;
+        vpnSelect.textContent = '';
+        for (const n of nodes) {
+          const opt = document.createElement('option');
+          opt.value = String(n.index);
+          opt.textContent = n.label;
+          vpnSelect.appendChild(opt);
+        }
+        if (vpn.activeNode && typeof vpn.activeNode.index === 'number') {
+          vpnSelect.value = String(vpn.activeNode.index);
+        }
+      }
+    }
+
     function applyData(data) {
       document.getElementById('stat-online').textContent = data.online + ' / ' + data.total;
       document.getElementById('stat-uptime').textContent = formatDuration(data.uptimeSeconds);
+      applyVpnData(data.vpn);
 
       const container = document.getElementById('bots-container');
       const bots = data.bots || [];
@@ -668,7 +764,7 @@ function renderDashboardHtml(initialSummary, initialUptime) {
 </html>`;
 }
 
-function startWebServer(botManager) {
+function startWebServer(botManager, vpnManager = null) {
   const port = Number(process.env.PORT) || 3000;
   const startedAt = Date.now();
 
@@ -677,6 +773,7 @@ function startWebServer(botManager) {
     const reqPath = urlObj.pathname;
     const uptimeSeconds = Math.floor((Date.now() - startedAt) / 1000);
     const summary = botManager.getSummary();
+    const vpn = vpnManager ? vpnManager.getStatus() : null;
 
     if (req.method === 'GET' && reqPath === '/health') {
       res.writeHead(200, {
@@ -703,9 +800,33 @@ function startWebServer(botManager) {
         JSON.stringify({
           status: 'ok',
           uptimeSeconds,
+          vpn,
           ...summary,
         })
       );
+      return;
+    }
+
+    if (req.method === 'POST' && reqPath === '/api/vpn/switch') {
+      if (!vpnManager) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'VPN не подключён' }));
+        return;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const result = await vpnManager.switchNode(Number(body.index));
+        if (result.ok) {
+          botManager.reconnectAll();
+        }
+        res.writeHead(result.ok ? 200 : 400, {
+          'Content-Type': 'application/json; charset=utf-8',
+        });
+        res.end(JSON.stringify({ ...result, vpn: vpnManager.getStatus() }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
       return;
     }
 
@@ -760,7 +881,7 @@ function startWebServer(botManager) {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
       });
-      res.end(renderDashboardHtml(summary, uptimeSeconds));
+      res.end(renderDashboardHtml(summary, uptimeSeconds, vpn));
       return;
     }
 
