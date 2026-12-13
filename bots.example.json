@@ -1,0 +1,50 @@
+{
+  "server": {
+    "host": "play.example.com",
+    "port": 25565,
+    "version": "auto"
+  },
+  "staggerDelayMs": 5000,
+  "defaults": {
+    "auth": {
+      "enabled": true,
+      "registerCommand": "/register {password} {password}",
+      "loginCommand": "/login {password}",
+      "delayMs": 2000,
+      "fallbackLoginOnSpawn": true
+    },
+    "postJoinCommands": [
+      { "command": "/server survival", "delayMs": 4000 },
+      { "command": "/home farm", "delayMs": 3000 }
+    ],
+    "armSwing": {
+      "enabled": true,
+      "intervalMs": 15000,
+      "attackNearestEntity": false
+    },
+    "reconnect": {
+      "enabled": true,
+      "baseDelayMs": 10000,
+      "maxDelayMs": 120000
+    }
+  },
+  "bots": [
+    {
+      "username": "ChunkBot1",
+      "password": "ChangeMe123"
+    },
+    {
+      "username": "ChunkBot2",
+      "password": "ChangeMe123",
+      "postJoinCommands": [
+        { "command": "/server survival", "delayMs": 4000 },
+        { "command": "/home farm2", "delayMs": 3000 }
+      ],
+      "armSwing": {
+        "enabled": true,
+        "intervalMs": 10000,
+        "attackNearestEntity": false
+      }
+    }
+  ]
+}
