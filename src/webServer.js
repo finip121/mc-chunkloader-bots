@@ -456,12 +456,23 @@ function renderDashboardHtml(initialSummary, initialUptime, initialVpn) {
       const serverEl = document.createElement('code');
       titleWrap.append(nameEl, badgeEl, serverEl);
 
+      const btnGroup = document.createElement('div');
+      btnGroup.style.display = 'flex';
+      btnGroup.style.gap = '8px';
+      btnGroup.style.flexWrap = 'wrap';
+
+      const sneakBtn = document.createElement('button');
+      sneakBtn.type = 'button';
+      sneakBtn.className = 'btn btn-secondary';
+      sneakBtn.textContent = 'Шифт: ВКЛ';
+
       const reconnectBtn = document.createElement('button');
       reconnectBtn.type = 'button';
       reconnectBtn.className = 'btn btn-secondary';
       reconnectBtn.textContent = 'Переподключить';
 
-      header.append(titleWrap, reconnectBtn);
+      btnGroup.append(sneakBtn, reconnectBtn);
+      header.append(titleWrap, btnGroup);
 
       const meta = document.createElement('div');
       meta.className = 'bot-meta';
@@ -538,6 +549,8 @@ function renderDashboardHtml(initialSummary, initialUptime, initialVpn) {
         reverseCheck,
         mapCaption,
         logBox,
+        sneakBtn,
+        isSneaking: Boolean(bot.sneaking),
         lastMapVersion: -1,
         mapsPayload: null,
         fetchingMaps: false,
@@ -566,6 +579,30 @@ function renderDashboardHtml(initialSummary, initialUptime, initialVpn) {
           } else {
             actionMsg.className = 'action-msg err';
             actionMsg.textContent = data.error || 'Ошибка отправки';
+          }
+        } catch (err) {
+          actionMsg.className = 'action-msg err';
+          actionMsg.textContent = 'Ошибка сети: ' + err.message;
+        }
+      });
+
+      sneakBtn.addEventListener('click', async () => {
+        const nextState = !refs.isSneaking;
+        actionMsg.className = 'action-msg';
+        actionMsg.textContent = 'Переключение шифта...';
+        try {
+          const res = await fetch('/api/sneak', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: bot.username, enabled: nextState }),
+          });
+          const data = await res.json();
+          if (res.ok && data.ok) {
+            actionMsg.textContent = data.sneaking ? 'Шифт включён' : 'Шифт выключен';
+            refreshStatus();
+          } else {
+            actionMsg.className = 'action-msg err';
+            actionMsg.textContent = data.error || 'Ошибка';
           }
         } catch (err) {
           actionMsg.className = 'action-msg err';
@@ -708,6 +745,10 @@ function renderDashboardHtml(initialSummary, initialUptime, initialVpn) {
         refs.badgeEl.style.color = badge.fg;
         refs.badgeEl.textContent = badge.label;
         refs.serverEl.textContent = bot.server;
+        refs.isSneaking = bot.sneaking !== false;
+        refs.sneakBtn.textContent = refs.isSneaking ? 'Шифт: ВКЛ' : 'Шифт: ВЫКЛ';
+        refs.sneakBtn.style.borderColor = refs.isSneaking ? '#238636' : '#30363d';
+        refs.sneakBtn.style.color = refs.isSneaking ? '#5ee39a' : '#c9d1d9';
 
         const coords = bot.position
           ? bot.position.x + ', ' + bot.position.y + ', ' + bot.position.z
@@ -720,6 +761,7 @@ function renderDashboardHtml(initialSummary, initialUptime, initialVpn) {
         const items = [
           ['Координаты:', coords],
           ['В сети с:', since],
+          ['Шифт:', bot.sneaking !== false ? 'ВКЛ' : 'ВЫКЛ'],
           ['Реконнекты:', String(bot.reconnectCount || 0)],
           ['Карт:', String(bot.mapCount || 0)],
           ['Событие:', bot.lastEvent || '—'],
@@ -850,6 +892,21 @@ function startWebServer(botManager, vpnManager = null) {
       try {
         const body = await readJsonBody(req);
         const result = botManager.sendChat(body.username, body.message);
+        res.writeHead(result.ok ? 200 : 400, {
+          'Content-Type': 'application/json; charset=utf-8',
+        });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && reqPath === '/api/sneak') {
+      try {
+        const body = await readJsonBody(req);
+        const result = botManager.setSneak(body.username, body.enabled);
         res.writeHead(result.ok ? 200 : 400, {
           'Content-Type': 'application/json; charset=utf-8',
         });
