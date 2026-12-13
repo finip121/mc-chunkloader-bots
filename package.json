@@ -1,0 +1,15 @@
+{
+  "name": "mc-chunkloader-bots",
+  "version": "1.0.0",
+  "description": "Multi-bot Minecraft chunk-loader for offline-mode servers with Render keep-alive server",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "mineflayer": "^4.39.0"
+  }
+}
