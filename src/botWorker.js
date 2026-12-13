@@ -1,4 +1,5 @@
 const mineflayer = require('mineflayer');
+const { SocksClient } = require('socks');
 
 const MAX_LOG_ENTRIES = 20;
 const ATTACK_RANGE_BLOCKS = 3.5;
@@ -6,12 +7,48 @@ const RESET_BACKOFF_AFTER_MS = 60000;
 const WINDOW_POLL_INTERVAL_MS = 250;
 const MAX_STORED_MAPS = 36;
 
+function extractChatText(node) {
+  if (node === undefined || node === null) {
+    return '';
+  }
+  if (typeof node === 'string' || typeof node === 'number') {
+    return String(node);
+  }
+  if (Array.isArray(node)) {
+    return node.map(extractChatText).join('');
+  }
+  if (typeof node !== 'object') {
+    return '';
+  }
+
+  // Handle Minecraft NBT compound format: { type: 'compound', value: { text: { value: '...' }, extra: { value: { value: [...] } } } }
+  if (node.type && node.value !== undefined) {
+    return extractChatText(node.value);
+  }
+
+  let out = '';
+  if (node.text !== undefined) {
+    out += extractChatText(node.text);
+  }
+  if (node.extra !== undefined) {
+    out += extractChatText(node.extra);
+  }
+  if (!out && node.value !== undefined) {
+    out += extractChatText(node.value);
+  }
+  return out;
+}
+
 function formatReason(reason) {
   if (reason === undefined || reason === null) {
     return 'unknown reason';
   }
   if (typeof reason === 'string') {
     return reason;
+  }
+  const extracted = extractChatText(reason).replace(/\s+/g, ' ').trim();
+  if (extracted) {
+    return extracted;
   }
   try {
     return JSON.stringify(reason);
@@ -157,7 +194,14 @@ class BotWorker {
     this.mapUpdatedAt = null;
     this.mapVersion += 1;
     this.status = 'connecting';
-    this.log(`Подключение к ${this.config.host}:${this.config.port}...`);
+    const proxy = this.config.proxy;
+    if (proxy) {
+      this.log(
+        `Подключение к ${this.config.host}:${this.config.port} через SOCKS5 ${proxy.host}:${proxy.port}...`
+      );
+    } else {
+      this.log(`Подключение к ${this.config.host}:${this.config.port}...`);
+    }
 
     const options = {
       host: this.config.host,
@@ -169,6 +213,38 @@ class BotWorker {
 
     if (this.config.version) {
       options.version = this.config.version;
+    }
+
+    if (proxy) {
+      options.connect = (client) => {
+        const socksOptions = {
+          proxy: {
+            host: proxy.host,
+            port: proxy.port,
+            type: 5,
+          },
+          command: 'connect',
+          destination: {
+            host: this.config.host,
+            port: this.config.port,
+          },
+          timeout: 15000,
+        };
+
+        if (proxy.username || proxy.password) {
+          socksOptions.proxy.userId = proxy.username;
+          socksOptions.proxy.password = proxy.password;
+        }
+
+        SocksClient.createConnection(socksOptions, (err, info) => {
+          if (err) {
+            client.emit('error', new Error(`SOCKS5 proxy error: ${err.message}`));
+            return;
+          }
+          client.setSocket(info.socket);
+          client.emit('connect');
+        });
+      };
     }
 
     let bot;
@@ -776,6 +852,9 @@ class BotWorker {
     return {
       username: this.config.username,
       server: `${this.config.host}:${this.config.port}`,
+      proxy: this.config.proxy
+        ? `${this.config.proxy.host}:${this.config.proxy.port}`
+        : null,
       status: this.status,
       connectedSince: this.connectedSince
         ? new Date(this.connectedSince).toISOString()
