@@ -10,15 +10,6 @@ const STATUS_BADGES = {
   stopped: { label: 'Остановлен', bg: '#3d161b', fg: '#f47b84' },
 };
 
-function escapeHtml(value) {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -69,7 +60,7 @@ function renderDashboardHtml(initialSummary, initialUptime) {
       background: #0d1117;
       color: #e6edf3;
     }
-    .container { max-width: 1120px; margin: 0 auto; }
+    .container { max-width: 1220px; margin: 0 auto; }
     header {
       display: flex;
       flex-wrap: wrap;
@@ -124,30 +115,55 @@ function renderDashboardHtml(initialSummary, initialUptime) {
     }
     .bot-body {
       display: grid;
-      grid-template-columns: 280px 1fr;
+      grid-template-columns: minmax(320px, 540px) 1fr;
       gap: 16px;
       padding: 16px;
     }
-    @media (max-width: 780px) {
+    @media (max-width: 900px) {
       .bot-body { grid-template-columns: 1fr; }
     }
     .map-box {
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 8px;
+      gap: 10px;
       background: #0d1117;
       border: 1px solid #30363d;
       border-radius: 8px;
       padding: 12px;
     }
     .map-canvas {
-      width: 256px;
-      height: 256px;
+      width: 100%;
+      max-width: 512px;
+      height: auto;
       image-rendering: pixelated;
       background: #161b22;
       border: 1px solid #30363d;
       border-radius: 4px;
+    }
+    .map-controls {
+      width: 100%;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: #8b949e;
+    }
+    .map-controls label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+    }
+    .map-select {
+      background: #161b22;
+      color: #e6edf3;
+      border: 1px solid #30363d;
+      border-radius: 4px;
+      padding: 3px 6px;
+      font-size: 12px;
     }
     .map-caption { font-size: 12px; color: #8b949e; text-align: center; }
     .controls-col {
@@ -201,7 +217,7 @@ function renderDashboardHtml(initialSummary, initialUptime) {
       color: #c9d1d9;
       white-space: pre-wrap;
       word-break: break-word;
-      height: 215px;
+      height: 250px;
       overflow-y: auto;
     }
     code {
@@ -236,7 +252,7 @@ function renderDashboardHtml(initialSummary, initialUptime) {
     <div id="bots-container"></div>
 
     <footer>
-      <span>Статус, карта и логи обновляются каждые 2.5 сек без перезагрузки</span>
+      <span>Статус, карты и логи обновляются каждые 2.5 сек без перезагрузки</span>
       <span>API: <a href="/health">/health</a> | <a href="/api/status">/api/status</a></span>
     </footer>
   </div>
@@ -272,13 +288,17 @@ function renderDashboardHtml(initialSummary, initialUptime) {
       return parts.join(' ');
     }
 
-    function drawMapOnCanvas(canvas, base64) {
-      const ctx = canvas.getContext('2d');
-      if (!base64) {
-        ctx.fillStyle = '#0d1117';
-        ctx.fillRect(0, 0, 128, 128);
-        return;
-      }
+    function autoPickCols(n) {
+      if (n <= 1) return 1;
+      if (n === 2 || n === 4) return 2;
+      if (n === 3 || n === 6 || n === 9) return 3;
+      if (n === 8 || n === 12) return 4;
+      if (n === 10 || n === 15) return 5;
+      return Math.ceil(Math.sqrt(n));
+    }
+
+    function paintTile(ctx, base64, offsetX, offsetY) {
+      if (!base64) return;
       const binary = atob(base64);
       const img = ctx.createImageData(128, 128);
       const len = Math.min(binary.length, 128 * 128);
@@ -301,7 +321,88 @@ function renderDashboardHtml(initialSummary, initialUptime) {
           img.data[p + 3] = 255;
         }
       }
-      ctx.putImageData(img, 0, 0);
+      ctx.putImageData(img, offsetX, offsetY);
+    }
+
+    function renderMapsOnCanvas(refs) {
+      const payload = refs.mapsPayload;
+      const canvas = refs.canvas;
+      const ctx = canvas.getContext('2d');
+
+      if (!payload || !payload.tiles || payload.tiles.length === 0) {
+        canvas.width = 128;
+        canvas.height = 128;
+        ctx.fillStyle = '#0d1117';
+        ctx.fillRect(0, 0, 128, 128);
+        refs.mapCaption.textContent = 'Ожидание карт от сервера...';
+        return;
+      }
+
+      const tiles = payload.tiles;
+      const manualCols = Number(refs.colSelect.value || 0);
+      const reverseOrder = refs.reverseCheck.checked;
+
+      let cols;
+      let rows;
+      const placed = [];
+
+      const hasFrameCoords =
+        !manualCols &&
+        payload.layout === 'frames' &&
+        payload.cols > 0 &&
+        payload.rows > 0 &&
+        tiles.some((t) => typeof t.col === 'number' && typeof t.row === 'number');
+
+      if (hasFrameCoords) {
+        cols = payload.cols;
+        rows = payload.rows;
+        const unplaced = [];
+        for (const t of tiles) {
+          if (typeof t.col === 'number' && typeof t.row === 'number') {
+            const col = reverseOrder ? cols - 1 - t.col : t.col;
+            placed.push({ base64: t.base64, col, row: t.row });
+          } else {
+            unplaced.push(t);
+          }
+        }
+        if (unplaced.length > 0) {
+          const extraRows = Math.ceil(unplaced.length / cols);
+          for (let i = 0; i < unplaced.length; i++) {
+            placed.push({
+              base64: unplaced[i].base64,
+              col: i % cols,
+              row: rows + Math.floor(i / cols),
+            });
+          }
+          rows += extraRows;
+        }
+      } else {
+        const list = reverseOrder ? [...tiles].reverse() : tiles;
+        cols = manualCols > 0 ? manualCols : autoPickCols(list.length);
+        rows = Math.ceil(list.length / cols);
+        for (let i = 0; i < list.length; i++) {
+          placed.push({
+            base64: list[i].base64,
+            col: i % cols,
+            row: Math.floor(i / cols),
+          });
+        }
+      }
+
+      canvas.width = cols * 128;
+      canvas.height = rows * 128;
+      ctx.fillStyle = '#0d1117';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      for (const item of placed) {
+        paintTile(ctx, item.base64, item.col * 128, item.row * 128);
+      }
+
+      const timeStr = payload.updatedAt ? payload.updatedAt.slice(11, 19) + ' UTC' : '';
+      const modeLabel = hasFrameCoords ? 'авто-рамки' : 'сетка';
+      refs.mapCaption.textContent =
+        'Карты: ' + tiles.length + ' шт. (' + cols + '×' + rows + ', ' + modeLabel + ')' +
+        (timeStr ? ' · ' + timeStr : '');
     }
 
     const botCards = new Map();
@@ -341,9 +442,32 @@ function renderDashboardHtml(initialSummary, initialUptime) {
       canvas.width = 128;
       canvas.height = 128;
       canvas.className = 'map-canvas';
+
+      const mapControls = document.createElement('div');
+      mapControls.className = 'map-controls';
+
+      const colLabel = document.createElement('label');
+      colLabel.textContent = 'Колонок: ';
+      const colSelect = document.createElement('select');
+      colSelect.className = 'map-select';
+      for (const [val, text] of [['0', 'Авто'], ['1', '1'], ['2', '2'], ['3', '3'], ['4', '4'], ['5', '5'], ['6', '6']]) {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = text;
+        colSelect.appendChild(opt);
+      }
+      colLabel.appendChild(colSelect);
+
+      const revLabel = document.createElement('label');
+      const reverseCheck = document.createElement('input');
+      reverseCheck.type = 'checkbox';
+      revLabel.append(reverseCheck, document.createTextNode('Отзеркалить'));
+
+      mapControls.append(colLabel, revLabel);
+
       const mapCaption = document.createElement('div');
       mapCaption.className = 'map-caption';
-      mapBox.append(canvas, mapCaption);
+      mapBox.append(canvas, mapControls, mapCaption);
 
       const controlsCol = document.createElement('div');
       controlsCol.className = 'controls-col';
@@ -370,6 +494,24 @@ function renderDashboardHtml(initialSummary, initialUptime) {
       controlsCol.append(form, actionMsg, logBox);
       body.append(mapBox, controlsCol);
       card.append(header, meta, body);
+
+      const refs = {
+        card,
+        badgeEl,
+        serverEl,
+        meta,
+        canvas,
+        colSelect,
+        reverseCheck,
+        mapCaption,
+        logBox,
+        lastMapVersion: -1,
+        mapsPayload: null,
+        fetchingMaps: false,
+      };
+
+      colSelect.addEventListener('change', () => renderMapsOnCanvas(refs));
+      reverseCheck.addEventListener('change', () => renderMapsOnCanvas(refs));
 
       form.addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -421,7 +563,28 @@ function renderDashboardHtml(initialSummary, initialUptime) {
         }
       });
 
-      return { card, badgeEl, serverEl, meta, canvas, mapCaption, logBox };
+      return refs;
+    }
+
+    async function syncBotMaps(username, mapVersion, refs) {
+      if (refs.fetchingMaps || refs.lastMapVersion === mapVersion) {
+        return;
+      }
+      refs.fetchingMaps = true;
+      try {
+        const res = await fetch('/api/maps?username=' + encodeURIComponent(username), {
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
+        const payload = await res.json();
+        refs.mapsPayload = payload;
+        refs.lastMapVersion = payload.version;
+        renderMapsOnCanvas(refs);
+      } catch {
+        // Ignore transient map fetch failures.
+      } finally {
+        refs.fetchingMaps = false;
+      }
     }
 
     function applyData(data) {
@@ -437,6 +600,7 @@ function renderDashboardHtml(initialSummary, initialUptime) {
           refs = createBotCard(bot);
           botCards.set(bot.username, refs);
           container.appendChild(refs.card);
+          renderMapsOnCanvas(refs);
         }
 
         const badge = STATUS_BADGES[bot.status] || {
@@ -461,6 +625,7 @@ function renderDashboardHtml(initialSummary, initialUptime) {
           ['Координаты:', coords],
           ['В сети с:', since],
           ['Реконнекты:', String(bot.reconnectCount || 0)],
+          ['Карт:', String(bot.mapCount || 0)],
           ['Событие:', bot.lastEvent || '—'],
         ];
         if (bot.lastError) {
@@ -474,10 +639,7 @@ function renderDashboardHtml(initialSummary, initialUptime) {
           refs.meta.appendChild(span);
         }
 
-        drawMapOnCanvas(refs.canvas, bot.mapBase64);
-        refs.mapCaption.textContent = bot.hasMap
-          ? 'Карта получена (' + (bot.mapUpdatedAt || '').slice(11, 19) + ' UTC)'
-          : 'Ожидание карты от сервера...';
+        syncBotMaps(bot.username, bot.mapVersion || 0, refs);
 
         const nearBottom =
           refs.logBox.scrollHeight - refs.logBox.scrollTop - refs.logBox.clientHeight < 24;
@@ -511,7 +673,8 @@ function startWebServer(botManager) {
   const startedAt = Date.now();
 
   const server = http.createServer(async (req, res) => {
-    const reqPath = (req.url || '/').split('?')[0];
+    const urlObj = new URL(req.url || '/', 'http://localhost');
+    const reqPath = urlObj.pathname;
     const uptimeSeconds = Math.floor((Date.now() - startedAt) / 1000);
     const summary = botManager.getSummary();
 
@@ -543,6 +706,22 @@ function startWebServer(botManager) {
           ...summary,
         })
       );
+      return;
+    }
+
+    if (req.method === 'GET' && reqPath === '/api/maps') {
+      const username = urlObj.searchParams.get('username') || '';
+      const payload = botManager.getBotMaps(username);
+      if (!payload) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: `Бот "${username}" не найден` }));
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(JSON.stringify(payload));
       return;
     }
 
