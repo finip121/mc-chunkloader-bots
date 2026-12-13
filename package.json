@@ -10,6 +10,7 @@
     "start": "node src/index.js"
   },
   "dependencies": {
-    "mineflayer": "^4.39.0"
+    "mineflayer": "^4.39.0",
+    "socks": "^2.8.3"
   }
 }
