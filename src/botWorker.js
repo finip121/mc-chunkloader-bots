@@ -41,10 +41,15 @@ class BotWorker {
     this.stopped = false;
     this.authSent = false;
     this.postJoinStarted = false;
+    this.waitingForVerification = false;
     this.timers = new Set();
     this.sleepCancelers = new Set();
     this.armSwingInterval = null;
     this.reconnectTimer = null;
+
+    this.mapPixels = new Uint8Array(128 * 128);
+    this.mapUpdatedAt = null;
+    this.mapId = null;
   }
 
   sleep(ms) {
@@ -146,6 +151,10 @@ class BotWorker {
     this.cleanupSessionTimers();
     this.authSent = false;
     this.postJoinStarted = false;
+    this.waitingForVerification = false;
+    this.mapPixels.fill(0);
+    this.mapUpdatedAt = null;
+    this.mapId = null;
     this.status = 'connecting';
     this.log(`Подключение к ${this.config.host}:${this.config.port}...`);
 
@@ -191,9 +200,20 @@ class BotWorker {
       if (clean) {
         const truncated = clean.length > 140 ? `${clean.slice(0, 140)}...` : clean;
         this.log(`[Чат] ${truncated}`);
+        const lower = clean.toLowerCase();
+        if (matchesAny(lower, ['картинки', 'капч', 'проверк'])) {
+          this.waitingForVerification = true;
+        }
       }
       this.handleChatAuth(bot, message);
     });
+
+    if (bot._client && typeof bot._client.on === 'function') {
+      bot._client.on('map', (packet) => {
+        if (this.bot !== bot || this.stopped || !packet) return;
+        this.handleMapPacket(packet);
+      });
+    }
 
     bot.on('spawn', () => {
       if (this.bot !== bot || this.stopped) return;
@@ -220,6 +240,10 @@ class BotWorker {
       if (this.bot !== bot) return;
       this.cleanupSessionTimers();
       this.bot = null;
+      this.waitingForVerification = false;
+      this.mapPixels.fill(0);
+      this.mapUpdatedAt = null;
+      this.mapId = null;
 
       if (this.connectedSince && Date.now() - this.connectedSince >= RESET_BACKOFF_AFTER_MS) {
         this.reconnectAttempt = 0;
@@ -280,6 +304,9 @@ class BotWorker {
         const fallbackDelay = Number(authCfg.delayMs ?? 2000) + 1500;
         this.scheduleTimeout(() => {
           if (this.bot !== bot) return;
+          if (this.waitingForVerification) {
+            return;
+          }
           if (!this.authSent) {
             this.authSent = true;
             const loginTemplate = authCfg.loginCommand || '/login {password}';
@@ -510,6 +537,71 @@ class BotWorker {
     }, delayMs);
   }
 
+  handleMapPacket(packet) {
+    const colsRaw = Number(packet.columns || 0);
+    const rowsRaw = Number(packet.rows || 0);
+    const cols = colsRaw < 0 ? colsRaw + 256 : colsRaw;
+    const rows = rowsRaw < 0 ? rowsRaw + 256 : rowsRaw;
+    const xRaw = Number(packet.x || 0);
+    const zRaw = Number(packet.y ?? packet.z ?? 0);
+    const offsetX = xRaw < 0 ? xRaw + 256 : xRaw;
+    const offsetZ = zRaw < 0 ? zRaw + 256 : zRaw;
+
+    if (cols <= 0 || rows <= 0 || !packet.data) {
+      return;
+    }
+
+    if (packet.itemDamage !== undefined && packet.itemDamage !== this.mapId) {
+      this.mapPixels.fill(0);
+      this.mapId = packet.itemDamage;
+    }
+
+    for (let row = 0; row < rows; row += 1) {
+      for (let col = 0; col < cols; col += 1) {
+        const targetX = offsetX + col;
+        const targetZ = offsetZ + row;
+        if (targetX >= 0 && targetX < 128 && targetZ >= 0 && targetZ < 128) {
+          const idx = col + row * cols;
+          if (idx < packet.data.length) {
+            this.mapPixels[targetX + targetZ * 128] = packet.data[idx] & 0xff;
+          }
+        }
+      }
+    }
+
+    this.mapUpdatedAt = Date.now();
+  }
+
+  sendManualChat(text) {
+    if (!this.bot) {
+      return { ok: false, error: 'Бот сейчас не подключён' };
+    }
+    const clean = String(text ?? '').trim();
+    if (!clean) {
+      return { ok: false, error: 'Пустое сообщение' };
+    }
+    this.safeChat(this.bot, clean, `[Ручной ввод] Отправлено: ${clean}`);
+    return { ok: true };
+  }
+
+  forceReconnect() {
+    this.stopped = false;
+    this.cleanupSessionTimers();
+    this.clearReconnectTimer();
+    if (this.bot) {
+      const oldBot = this.bot;
+      this.bot = null;
+      try {
+        oldBot.quit('Manual reconnect');
+      } catch {
+        // Ignore quit errors on stale socket.
+      }
+    }
+    this.reconnectAttempt = 0;
+    this.connect();
+    return { ok: true };
+  }
+
   getStatus() {
     let position = null;
     if (this.bot && this.bot.entity && this.bot.entity.position) {
@@ -530,6 +622,13 @@ class BotWorker {
         : null,
       reconnectCount: this.reconnectCount,
       position,
+      hasMap: Boolean(this.mapUpdatedAt),
+      mapUpdatedAt: this.mapUpdatedAt
+        ? new Date(this.mapUpdatedAt).toISOString()
+        : null,
+      mapBase64: this.mapUpdatedAt
+        ? Buffer.from(this.mapPixels).toString('base64')
+        : null,
       lastEvent: this.lastEvent,
       lastError: this.lastError,
       recentLogs: [...this.recentLogs],
