@@ -160,6 +160,7 @@ function loadConfig() {
         maxDelayMs: 120000,
       },
       proxy: null,
+      sneak: true,
     },
     isPlainObject(raw.defaults) ? raw.defaults : {}
   );
@@ -204,6 +205,7 @@ function loadConfig() {
       armSwing: merged.armSwing,
       reconnect: merged.reconnect,
       proxy: normalizeProxy(merged.proxy, username),
+      sneak: merged.sneak !== false,
     };
   });
 
