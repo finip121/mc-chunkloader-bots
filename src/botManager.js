@@ -61,6 +61,14 @@ class BotManager {
     }
   }
 
+  setSneak(username, enabled) {
+    const worker = this.findWorker(username);
+    if (!worker) {
+      return { ok: false, error: `Бот "${username}" не найден` };
+    }
+    return worker.setSneak(enabled);
+  }
+
   setDefaultProxy(proxyObj) {
     for (const worker of this.workers) {
       if (!worker.config.proxy) {
