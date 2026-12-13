@@ -4,6 +4,7 @@ const MAX_LOG_ENTRIES = 20;
 const ATTACK_RANGE_BLOCKS = 3.5;
 const RESET_BACKOFF_AFTER_MS = 60000;
 const WINDOW_POLL_INTERVAL_MS = 250;
+const MAX_STORED_MAPS = 36;
 
 function formatReason(reason) {
   if (reason === undefined || reason === null) {
@@ -47,9 +48,9 @@ class BotWorker {
     this.armSwingInterval = null;
     this.reconnectTimer = null;
 
-    this.mapPixels = new Uint8Array(128 * 128);
+    this.maps = new Map();
     this.mapUpdatedAt = null;
-    this.mapId = null;
+    this.mapVersion = 0;
   }
 
   sleep(ms) {
@@ -152,9 +153,9 @@ class BotWorker {
     this.authSent = false;
     this.postJoinStarted = false;
     this.waitingForVerification = false;
-    this.mapPixels.fill(0);
+    this.maps.clear();
     this.mapUpdatedAt = null;
-    this.mapId = null;
+    this.mapVersion += 1;
     this.status = 'connecting';
     this.log(`Подключение к ${this.config.host}:${this.config.port}...`);
 
@@ -241,9 +242,9 @@ class BotWorker {
       this.cleanupSessionTimers();
       this.bot = null;
       this.waitingForVerification = false;
-      this.mapPixels.fill(0);
+      this.maps.clear();
       this.mapUpdatedAt = null;
-      this.mapId = null;
+      this.mapVersion += 1;
 
       if (this.connectedSince && Date.now() - this.connectedSince >= RESET_BACKOFF_AFTER_MS) {
         this.reconnectAttempt = 0;
@@ -551,9 +552,15 @@ class BotWorker {
       return;
     }
 
-    if (packet.itemDamage !== undefined && packet.itemDamage !== this.mapId) {
-      this.mapPixels.fill(0);
-      this.mapId = packet.itemDamage;
+    const mapId = Number(packet.itemDamage ?? 0);
+    let entry = this.maps.get(mapId);
+    if (!entry) {
+      if (this.maps.size >= MAX_STORED_MAPS) {
+        const oldestKey = this.maps.keys().next().value;
+        this.maps.delete(oldestKey);
+      }
+      entry = { pixels: new Uint8Array(128 * 128), updatedAt: Date.now() };
+      this.maps.set(mapId, entry);
     }
 
     for (let row = 0; row < rows; row += 1) {
@@ -563,13 +570,166 @@ class BotWorker {
         if (targetX >= 0 && targetX < 128 && targetZ >= 0 && targetZ < 128) {
           const idx = col + row * cols;
           if (idx < packet.data.length) {
-            this.mapPixels[targetX + targetZ * 128] = packet.data[idx] & 0xff;
+            entry.pixels[targetX + targetZ * 128] = packet.data[idx] & 0xff;
           }
         }
       }
     }
 
-    this.mapUpdatedAt = Date.now();
+    entry.updatedAt = Date.now();
+    this.mapUpdatedAt = entry.updatedAt;
+    this.mapVersion += 1;
+  }
+
+  extractMapIdFromFrame(entity) {
+    if (!entity || !Array.isArray(entity.metadata)) {
+      return null;
+    }
+
+    for (const meta of entity.metadata) {
+      if (!meta || typeof meta !== 'object' || meta.present === false) {
+        continue;
+      }
+
+      if (meta.nbt && meta.nbt.value && meta.nbt.value.map && meta.nbt.value.map.value !== undefined) {
+        return Number(meta.nbt.value.map.value);
+      }
+
+      if (Array.isArray(meta.components)) {
+        for (const comp of meta.components) {
+          if (comp && comp.type === 'map_id') {
+            const val = comp.data ?? comp.value;
+            if (val !== undefined && val !== null) {
+              return Number(typeof val === 'object' ? val.id ?? val.value : val);
+            }
+          }
+        }
+      } else if (meta.components && typeof meta.components === 'object') {
+        const mapComp = meta.components.map_id ?? meta.components['minecraft:map_id'];
+        if (mapComp !== undefined && mapComp !== null) {
+          return Number(typeof mapComp === 'object' ? mapComp.data ?? mapComp.value : mapComp);
+        }
+      }
+
+      if (typeof meta.itemDamage === 'number' && this.maps.has(meta.itemDamage)) {
+        return meta.itemDamage;
+      }
+    }
+
+    return null;
+  }
+
+  getMapsPayload() {
+    const updatedAt = this.mapUpdatedAt
+      ? new Date(this.mapUpdatedAt).toISOString()
+      : null;
+
+    if (this.maps.size === 0) {
+      return {
+        version: this.mapVersion,
+        layout: 'grid',
+        cols: 0,
+        rows: 0,
+        updatedAt,
+        tiles: [],
+      };
+    }
+
+    const frames = [];
+    const entities = this.bot && this.bot.entities ? Object.values(this.bot.entities) : [];
+    const botPos = this.bot && this.bot.entity ? this.bot.entity.position : null;
+
+    for (const entity of entities) {
+      if (!entity || !entity.position) continue;
+      const name = String(entity.name || '').toLowerCase();
+      const disp = String(entity.displayName || '').toLowerCase();
+      if (
+        name !== 'item_frame' &&
+        name !== 'glow_item_frame' &&
+        !disp.includes('item frame')
+      ) {
+        continue;
+      }
+      const mapId = this.extractMapIdFromFrame(entity);
+      if (mapId !== null && this.maps.has(mapId)) {
+        frames.push({
+          id: mapId,
+          x: Math.round(entity.position.x * 2) / 2,
+          y: Math.round(entity.position.y * 2) / 2,
+          z: Math.round(entity.position.z * 2) / 2,
+        });
+      }
+    }
+
+    if (frames.length >= 2 && botPos) {
+      const xs = frames.map((f) => f.x);
+      const ys = frames.map((f) => f.y);
+      const zs = frames.map((f) => f.z);
+      const rangeX = Math.max(...xs) - Math.min(...xs);
+      const rangeZ = Math.max(...zs) - Math.min(...zs);
+
+      const uniqueY = Array.from(new Set(ys)).sort((a, b) => b - a);
+      const alongX = rangeX >= rangeZ;
+      const horizValues = Array.from(new Set(alongX ? xs : zs));
+
+      if (alongX) {
+        const avgZ = zs.reduce((sum, v) => sum + v, 0) / zs.length;
+        horizValues.sort((a, b) => (avgZ > botPos.z ? b - a : a - b));
+      } else {
+        const avgX = xs.reduce((sum, v) => sum + v, 0) / xs.length;
+        horizValues.sort((a, b) => (avgX > botPos.x ? a - b : b - a));
+      }
+
+      const tiles = [];
+      const seenIds = new Set();
+
+      for (const frame of frames) {
+        if (seenIds.has(frame.id)) continue;
+        seenIds.add(frame.id);
+        const col = horizValues.indexOf(alongX ? frame.x : frame.z);
+        const row = uniqueY.indexOf(frame.y);
+        const entry = this.maps.get(frame.id);
+        tiles.push({
+          id: frame.id,
+          col,
+          row,
+          base64: Buffer.from(entry.pixels).toString('base64'),
+        });
+      }
+
+      for (const [id, entry] of this.maps.entries()) {
+        if (!seenIds.has(id)) {
+          tiles.push({
+            id,
+            col: null,
+            row: null,
+            base64: Buffer.from(entry.pixels).toString('base64'),
+          });
+        }
+      }
+
+      return {
+        version: this.mapVersion,
+        layout: 'frames',
+        cols: horizValues.length,
+        rows: uniqueY.length,
+        updatedAt,
+        tiles,
+      };
+    }
+
+    const sortedEntries = Array.from(this.maps.entries()).sort((a, b) => a[0] - b[0]);
+    return {
+      version: this.mapVersion,
+      layout: 'grid',
+      cols: null,
+      rows: null,
+      updatedAt,
+      tiles: sortedEntries.map(([id, entry]) => ({
+        id,
+        base64: Buffer.from(entry.pixels).toString('base64'),
+      })),
+    };
   }
 
   sendManualChat(text) {
@@ -622,12 +782,11 @@ class BotWorker {
         : null,
       reconnectCount: this.reconnectCount,
       position,
-      hasMap: Boolean(this.mapUpdatedAt),
+      hasMap: this.maps.size > 0,
+      mapCount: this.maps.size,
+      mapVersion: this.mapVersion,
       mapUpdatedAt: this.mapUpdatedAt
         ? new Date(this.mapUpdatedAt).toISOString()
-        : null,
-      mapBase64: this.mapUpdatedAt
-        ? Buffer.from(this.mapPixels).toString('base64')
         : null,
       lastEvent: this.lastEvent,
       lastError: this.lastError,
