@@ -37,6 +37,58 @@ function normalizeVersion(version) {
   return str;
 }
 
+function normalizeProxy(proxy, botLabel) {
+  if (!proxy) {
+    return null;
+  }
+
+  if (typeof proxy === 'string') {
+    const trimmed = proxy.trim();
+    if (!trimmed) {
+      return null;
+    }
+    let parsed;
+    try {
+      parsed = new URL(trimmed.includes('://') ? trimmed : `socks5://${trimmed}`);
+    } catch {
+      throw new Error(`Bot "${botLabel}" has invalid proxy URL`);
+    }
+    const host = parsed.hostname;
+    const port = Number(parsed.port);
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`Bot "${botLabel}" has invalid proxy host/port`);
+    }
+    return {
+      host,
+      port,
+      username: parsed.username ? decodeURIComponent(parsed.username) : '',
+      password: parsed.password ? decodeURIComponent(parsed.password) : '',
+    };
+  }
+
+  if (isPlainObject(proxy)) {
+    if (proxy.enabled === false) {
+      return null;
+    }
+    const host = proxy.host ? String(proxy.host).trim() : '';
+    const port = Number(proxy.port);
+    if (!host) {
+      return null;
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`Bot "${botLabel}" has invalid proxy port: ${proxy.port}`);
+    }
+    return {
+      host,
+      port,
+      username: String(proxy.username ?? proxy.userId ?? ''),
+      password: String(proxy.password ?? ''),
+    };
+  }
+
+  throw new Error(`Bot "${botLabel}" has unsupported proxy format`);
+}
+
 function loadRawConfig() {
   const envJson = process.env.BOTS_CONFIG_JSON;
   if (envJson && envJson.trim().length > 0) {
@@ -107,6 +159,7 @@ function loadConfig() {
         baseDelayMs: 10000,
         maxDelayMs: 120000,
       },
+      proxy: null,
     },
     isPlainObject(raw.defaults) ? raw.defaults : {}
   );
@@ -150,6 +203,7 @@ function loadConfig() {
       postJoinCommands: Array.isArray(merged.postJoinCommands) ? merged.postJoinCommands : [],
       armSwing: merged.armSwing,
       reconnect: merged.reconnect,
+      proxy: normalizeProxy(merged.proxy, username),
     };
   });
 
